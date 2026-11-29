@@ -2,6 +2,6 @@ name: astrbot_plugin_fart_battle
 display_name: 放屁大作战
 short_desc: 群聊随机放屁互动游戏，包含随机事件、免疫机制、称号收集、屁币奖励与排行榜。
 desc: 群聊随机放屁互动游戏，提供屁种图鉴、称号、屁币、神秘屁罐、空气质量、推理案件、随机事件、每日免疫者及周期排行榜。
-version: v2.1.0
+version: v2.3.1
 repo: ""
 author: 小仙
