@@ -1,0 +1,56 @@
+{
+  "enable_hourly_broadcast": {
+    "type": "bool",
+    "description": "整点随机放屁播报",
+    "default": true,
+    "hint": "开启后，通过机器人群列表接口查询机器人所在的全部群，并在每个群每小时整点随机抽取一名成员播报。可用群指令「放屁播报开/关」单独控制当前群。"
+  },
+  "enable_daily_award": {
+    "type": "bool",
+    "description": "每日屁王颁奖典礼",
+    "default": true,
+    "hint": "每天 23:00 公布本群当日中屁次数最高的群友。"
+  },
+  "enable_weekly_news": {
+    "type": "bool",
+    "description": "每周屁界新闻",
+    "default": true,
+    "hint": "每周日 23:10 向开启播报的群发送最近 7 天的屁界新闻。"
+  },
+  "enable_monthly_news": {
+    "type": "bool",
+    "description": "月度屁界排行榜",
+    "default": true,
+    "hint": "每月 1 日 23:20 公布上个月的屁界排行榜，并向月度第一名授予称号。"
+  },
+  "enable_quiet_hours": {
+    "type": "bool",
+    "description": "启用整点播报免打扰时段",
+    "default": true,
+    "hint": "开启后，免打扰时段内不发送自动整点放屁播报；每日颁奖和每周新闻仍按各自时间执行。"
+  },
+  "quiet_start": {
+    "type": "string",
+    "description": "免打扰开始时间",
+    "default": "00:00",
+    "hint": "24小时制 HH:MM，默认午夜开始。"
+  },
+  "quiet_end": {
+    "type": "string",
+    "description": "免打扰结束时间",
+    "default": "08:00",
+    "hint": "24小时制 HH:MM，默认08:00结束。"
+  },
+  "manual_cooldown": {
+    "type": "int",
+    "description": "手动随机放屁冷却秒数",
+    "default": 30,
+    "hint": "每个成员触发「随机放屁」后的个人冷却时间。"
+  },
+  "enable_daily_immunity": {
+    "type": "bool",
+    "description": "每日免疫者公布",
+    "default": true,
+    "hint": "每天 00:10 为每个开启播报的群抽选一名今日免疫者，并发放 1 次免疫次数。"
+  }
+}
