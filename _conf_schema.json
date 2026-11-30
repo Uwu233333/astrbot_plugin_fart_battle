@@ -11,41 +11,11 @@
     "default": 0,
     "hint": "填写 0–59。例如 15 表示每小时的 HH:15 播报；0 表示整点。"
   },
-  "enable_event_fart_god": {
+  "enable_random_events": {
     "type": "bool",
-    "description": "随机事件：屁神降临",
+    "description": "随机事件播报",
     "default": true,
-    "hint": "关闭后，随机事件不会抽中屁神降临。"
-  },
-  "enable_event_meteor": {
-    "type": "bool",
-    "description": "随机事件：天降屁灾",
-    "default": true,
-    "hint": "关闭后，随机事件不会抽中天降屁灾。"
-  },
-  "enable_event_alien": {
-    "type": "bool",
-    "description": "随机事件：外星屁文明入侵",
-    "default": true,
-    "hint": "关闭后，随机事件不会抽中外星屁文明入侵。"
-  },
-  "enable_event_immunity": {
-    "type": "bool",
-    "description": "随机事件：臭气免疫者",
-    "default": true,
-    "hint": "关闭后，随机事件不会抽中臭气免疫者。"
-  },
-  "enable_event_explosion": {
-    "type": "bool",
-    "description": "随机事件：屁界大爆炸",
-    "default": true,
-    "hint": "关闭后，随机事件不会抽中屁界大爆炸。"
-  },
-  "enable_event_experiment": {
-    "type": "bool",
-    "description": "随机事件：神秘实验事故",
-    "default": true,
-    "hint": "关闭后，随机事件不会抽中神秘实验事故。"
+    "hint": "开启后，随机事件会在任意分钟独立抽选触发，不依赖每小时随机放屁播报；关闭后暂停全部随机事件。"
   },
   "enable_daily_award": {
     "type": "bool",
@@ -93,6 +63,6 @@
     "type": "bool",
     "description": "每日免疫者公布",
     "default": true,
-    "hint": "每天 00:10 为开启播报的群抽选一名今日免疫者；获得免疫后当天全天有效，遭到手动攻击会反弹给攻击者。"
+    "hint": "每天 00:10 为开启播报的群抽选一名今日免疫者，并发放一次免疫次数。"
   }
 }
