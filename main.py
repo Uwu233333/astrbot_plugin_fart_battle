@@ -298,6 +298,37 @@ class FartBattlePlugin(Star):
         return "\u200b" + "\n".join(normalized) + "\u200b"
 
     @staticmethod
+    def _compact_event_lines(lines, max_lines=7, max_chars=240, line_chars=52):
+        """压缩事件说明；明确标记的群友名单不可截断、不可省略。"""
+        compact = []
+        for item in lines:
+            for raw in str(item).replace("\u200b", "").replace("\r", "\n").split("\n"):
+                value = " ".join(raw.split()).strip()
+                if not value:
+                    continue
+                is_name_list = value.startswith(("👥 波及群友：", "👥 获得奖励：", "👥 获得免疫：", "🎯 附赠命中："))
+                if len(value) > line_chars and not is_name_list:
+                    value = value[:line_chars - 1] + "…"
+                compact.append((value, is_name_list))
+        if not compact:
+            return ["🎲 随机事件已触发"]
+
+        # 名单行优先保留；即使名单较长，也允许突破字数上限，绝不隐藏受影响成员。
+        required = [value for value, required in compact if required]
+        optional = [value for value, required in compact if not required]
+        result = []
+        used = 0
+        for value in optional:
+            if len(result) >= max_lines or used + len(value) + (1 if result else 0) > max_chars:
+                continue
+            result.append(value)
+            used += len(value) + (1 if len(result) > 1 else 0)
+        result.extend(required)
+        if len(result) > max_lines or sum(map(len, result)) + len(result) - 1 > max_chars:
+            result = result[:max(0, max_lines - len(required))] + required
+        return result
+
+    @staticmethod
     async def _send_formatted(event, text):
         """参考鼻屎插件：通过 MessageChain 直接发送单条多行消息。"""
         chain = MessageChain().message(str(text))
@@ -1203,11 +1234,8 @@ class FartBattlePlugin(Star):
                 self._award_title(self._user(gid, uid, name), "屁界爆破专家")
             if not hit_results:
                 return
-            lines = ["💥【屁界大爆炸】", "", "群内臭气反应堆发生连锁爆炸！", f"本次波及 {len(hit_results)} 名群友：", ""]
-            for result in hit_results:
-                lines.extend(str(result).strip("\u200b").splitlines())
-                lines.append("")
-            lines.append("爆炸已暂时平息，请检查防臭面罩。")
+            affected = [self._display_name(self._user(gid, uid)) for uid in picked_ids]
+            lines = ["💥【屁界大爆炸】", "群内臭气反应堆发生连锁爆炸！", f"👥 波及群友：{'、'.join(affected)}", "爆炸已暂时平息，请检查防臭面罩。"]
         elif selected_event == "experiment":
             picked = await self._pick_member(gid)
             if not picked:
@@ -1244,11 +1272,8 @@ class FartBattlePlugin(Star):
                 hit_results.append(await self._fart_at(gid, uid, name, actor_name="天降屁雨", automatic=False))
             if not hit_results:
                 return
-            lines = ["🌧️💨【天降屁雨】", "", "气象台紧急预警：本群上空出现大范围屁云！", "臭气雨滴正在随机砸向群友！", f"本次被屁雨淋到的倒霉蛋（{len(hit_results)} 人）：", ""]
-            for result in hit_results:
-                lines.extend(str(result).strip("\u200b").splitlines())
-                lines.append("")
-            lines.append("请及时晾晒防臭面罩，短时间内不要开窗。")
+            affected = [self._display_name(self._user(gid, uid)) for uid in picked_ids]
+            lines = ["🌧️💨【天降屁雨】", "气象台预警：本群上空出现大范围屁云！", f"👥 波及群友：{'、'.join(affected)}", "请及时晾晒防臭面罩，短时间内不要开窗。"]
         elif selected_event == "group_stink":
             picked_ids, hit_results = [], []
             target_count = random.randint(3, 5)
@@ -1261,11 +1286,8 @@ class FartBattlePlugin(Star):
                 hit_results.append(await self._fart_at(gid, uid, name, actor_name="全群屁味扩散", automatic=False))
             if not hit_results:
                 return
-            lines = ["☣️【全群屁味】", "", "警报！不明臭气在群聊空间内迅速扩散！", "当前群聊空气质量：已经没有空气了。", f"首批中招成员（{len(hit_results)} 人）：", ""]
-            for result in hit_results:
-                lines.extend(str(result).strip("\u200b").splitlines())
-                lines.append("")
-            lines.append("全群进入临时臭气污染状态，建议集体撤离三秒钟。")
+            affected = [self._display_name(self._user(gid, uid)) for uid in picked_ids]
+            lines = ["☣️【全群屁味】", "警报！不明臭气在群聊空间内迅速扩散！", f"👥 波及群友：{'、'.join(affected)}", "全群进入临时臭气污染状态，建议集体撤离三秒钟。"]
         elif selected_event == "coin_airdrop":
             picked_ids, rewards = [], []
             target_count = random.randint(2, 4)
@@ -1281,7 +1303,7 @@ class FartBattlePlugin(Star):
                 rewards.append(f"{self._display_name(user)}：+{amount} 屁币")
             if not rewards:
                 return
-            lines = ["🪙【屁币空投】", "", "屁币运输机误把本群当成了财富回收站！", "以下群友捡到了空投：", *rewards, "", "请勿询问屁币是否经过消毒。"]
+            lines = ["🪙【屁币空投】", "屁币运输机误把本群当成了财富回收站！", f"👥 获得奖励：{'、'.join(r.split('：')[0] for r in rewards)}", "请勿询问屁币是否经过消毒。"]
         elif selected_event == "mask_airdrop":
             picked_ids, rewards = [], []
             target_count = random.randint(2, 4)
@@ -1296,7 +1318,7 @@ class FartBattlePlugin(Star):
                 rewards.append(f"{self._display_name(user)}：防臭免疫 +1（有效期 7 天，当前 {self._immunity_count(user)} 次）")
             if not rewards:
                 return
-            lines = ["😷【防臭面罩空投】", "", "防臭研究所紧急空投了一批面罩！", *rewards, "", "请妥善保管，别拿去当眼罩。"]
+            lines = ["😷【防臭面罩空投】", "防臭研究所紧急空投了一批面罩！", f"👥 获得免疫：{'、'.join(r.split('：')[0] for r in rewards)}", "请妥善保管，别拿去当眼罩。"]
         elif selected_event == "stink_bomb":
             picked = await self._pick_member(gid)
             if not picked:
@@ -1318,11 +1340,8 @@ class FartBattlePlugin(Star):
                 target_uid, target_name = target
                 hit_ids.append(target_uid)
                 hit_results.append(await self._fart_at(gid, target_uid, target_name, actor_name="臭屁炸弹冲击波", automatic=False))
-            lines.extend([f"本次爆炸波及 {len(hit_results)} 名群友：", ""])
-            for result in hit_results:
-                lines.extend(str(result).strip("\u200b").splitlines())
-                lines.append("")
-            lines.append("防爆小组提醒：请勿捡拾来历不明、会发出屁声的可疑物品。")
+            affected = [self._display_name(self._user(gid, target_id)) for target_id in hit_ids]
+            lines.extend([f"👥 波及群友：{'、'.join(affected)}", "防爆小组提醒：请勿捡拾来历不明的可疑物品。"] )
         elif selected_event.startswith("bonus_"):
             bonus_excluded_ids = []
             index = int(selected_event.split("_")[1]) - 1
@@ -1339,11 +1358,11 @@ class FartBattlePlugin(Star):
                     picked_ids.append(uid)
                     results.append(await self._fart_at(gid, uid, name, actor_name=title, automatic=False))
                 if results:
-                    lines.extend(["", f"💨 本次波及 {len(results)} 名群友："])
-                    for result in results:
-                        lines.extend(str(result).strip("\u200b").splitlines())
+                    affected = [self._display_name(self._user(gid, uid)) for uid in picked_ids]
+                    lines.append(f"👥 波及群友：{'、'.join(affected)}")
                 if mode == "mix":
-                    lines.append("🎁 混合事件：本次另有屁币补给！")
+                    lines.append("🎁 混合事件：另有屁币补给！")
+                    reward_names = []
                     for _ in range(random.randint(1, 2)):
                         picked = await self._pick_member(gid)
                         if not picked:
@@ -1352,12 +1371,15 @@ class FartBattlePlugin(Star):
                         user = self._user(gid, uid, name)
                         amount = random.randint(10, 45)
                         user["coins"] = int(user.get("coins", 0)) + amount
-                        lines.append(f"{self._display_name(user)} 获得 {amount} 屁币")
+                        reward_names.append(self._display_name(user))
+                    if reward_names:
+                        lines.append(f"👥 获得奖励：{'、'.join(reward_names)}")
             elif mode == "hit":
                 picked = await self._pick_member(gid)
                 if picked:
                     uid, name = picked
-                    lines.extend(["", str(await self._fart_at(gid, uid, name, actor_name=title, automatic=False)).strip("\u200b")])
+                    await self._fart_at(gid, uid, name, actor_name=title, automatic=False)
+                    lines.append(f"👥 波及群友：{self._display_name(self._user(gid, uid, name))}")
             elif mode == "coin":
                 picked_ids, rewards = [], []
                 for _ in range(random.randint(2, 4)):
@@ -1371,7 +1393,7 @@ class FartBattlePlugin(Star):
                     amount = random.randint(15, 55)
                     user["coins"] = int(user.get("coins", 0)) + amount
                     rewards.append(f"{self._display_name(user)}：+{amount} 屁币")
-                lines.extend(["", "🪙 屁币奖励：", *rewards])
+                lines.append(f"👥 获得奖励：{'、'.join(r.split('：')[0] for r in rewards)}")
             elif mode == "immunity":
                 picked_ids, rewards = [], []
                 for _ in range(random.randint(1, 3)):
@@ -1384,7 +1406,7 @@ class FartBattlePlugin(Star):
                     user = self._user(gid, uid, name)
                     total = self._grant_immunity(user, 1)
                     rewards.append(f"{self._display_name(user)}：限时免疫 +1（7 天有效，当前 {total} 次）")
-                lines.extend(["", "🛡️ 限时防臭补给：", *rewards])
+                lines.append(f"👥 获得免疫：{'、'.join(r.split('：')[0] for r in rewards)}")
             lines.extend(["", "事件已结算，屁币与中屁记录已计入个人数据。"])
         else:
             return
@@ -1394,11 +1416,11 @@ class FartBattlePlugin(Star):
             event_hit = await self._pick_member(gid, exclude_id=bonus_excluded_ids if selected_event.startswith("bonus_") else None)
             if event_hit:
                 hit_uid, hit_name = event_hit
-                hit_message = await self._fart_at(gid, hit_uid, hit_name, actor_name="随机事件", automatic=False)
-                lines.extend(["", "🎯【事件附赠随机放屁】", str(hit_message).strip("\u200b")])
+                await self._fart_at(gid, hit_uid, hit_name, actor_name="随机事件", automatic=False)
+                lines.extend(["🎯【事件附赠随机放屁】", f"🎯 附赠命中：{self._display_name(self._user(gid, hit_uid, hit_name))}"])
 
         self._save()
-        await self._send_group(gid, self._pretty_lines(lines))
+        await self._send_group(gid, self._pretty_lines(self._compact_event_lines(lines)))
 
     async def _daily_immunity_broadcast(self, gid, today):
         """每日 00:10 为本群抽选一名免疫者，并发放一次免疫次数。"""
