@@ -11,7 +11,7 @@ from astrbot.api.message_components import Image
 from astrbot.api.star import Context, Star, StarTools, register
 
 
-@register("astrbot_plugin_fart_battle", "小仙", "放屁大作战：随机放屁播报与群聊互动小游戏", "2.4.1")
+@register("astrbot_plugin_fart_battle", "小仙", "放屁大作战：随机放屁播报与群聊互动小游戏", "2.4.12")
 class FartBattlePlugin(Star):
     FARTS = [
         ("闷声屁", "悄无声息地释放，目标后知后觉", "🤫"),
@@ -125,6 +125,7 @@ class FartBattlePlugin(Star):
         self._scheduler_task = None
         self._last_hour_slot = ""
         self._last_event_minute = ""
+        self._last_event_discovery_slot = ""
 
     def _load(self):
         try:
@@ -297,6 +298,23 @@ class FartBattlePlugin(Star):
             normalized.pop()
         return "\u200b" + "\n".join(normalized) + "\u200b"
 
+    def _event_hit_detail(self, user, result):
+        """从单次放屁结算中提取具体屁种与效果，供随机事件名单逐人展示。"""
+        raw = str(result).replace("\u200b", "")
+        fart_name = "未知屁种"
+        effect = "已受到屁攻击"
+        blocked = "臭气防御成功" in raw
+        for line in raw.splitlines():
+            line = line.strip()
+            if line.startswith("💥 命中屁种："):
+                fart_name = line.split("：", 1)[1].strip()
+            elif line.startswith("📜 效果描述："):
+                effect = line.split("：", 1)[1].strip()
+        name = self._display_name(user)
+        if blocked:
+            return f"{name}：免疫抵挡"
+        return f"{name}：{fart_name}（{effect}）"
+
     @staticmethod
     def _compact_event_lines(lines, max_lines=7, max_chars=240, line_chars=52):
         """压缩事件说明；明确标记的群友名单不可截断、不可省略。"""
@@ -306,7 +324,7 @@ class FartBattlePlugin(Star):
                 value = " ".join(raw.split()).strip()
                 if not value:
                     continue
-                is_name_list = value.startswith(("👥 波及群友：", "👥 获得奖励：", "👥 获得免疫：", "🎯 附赠命中："))
+                is_name_list = value.startswith(("👥 波及群友：", "👥 中招详情：", "👥 获得奖励：", "👥 获得免疫：", "🎯 附赠命中：", "🎯 中招详情："))
                 if len(value) > line_chars and not is_name_list:
                     value = value[:line_chars - 1] + "…"
                 compact.append((value, is_name_list))
@@ -448,27 +466,53 @@ class FartBattlePlugin(Star):
         self._save()
 
     async def _send_group(self, gid, text, target_id=None):
-        """向指定群发送纯文本播报；target_id 参数仅为旧调用兼容，绝不发送 At。"""
+        """优先通过该群对应的 OneBot 客户端直发，失败再回退 AstrBot UMO。"""
         gid = str(gid)
         group = self._group(gid)
+        group_value = int(gid) if gid.isdigit() else gid
+        bot = self._bots.get(gid)
+        api = getattr(bot, "api", None) if bot is not None else None
+        callers = [getattr(api, "call_action", None), getattr(bot, "call_action", None)]
+        direct_errors = []
+        for caller in callers:
+            if not callable(caller):
+                continue
+            try:
+                result = caller("send_group_msg", group_id=group_value, message=str(text))
+                if hasattr(result, "__await__"):
+                    result = await asyncio.wait_for(result, timeout=12)
+                if isinstance(result, dict):
+                    retcode = result.get("retcode")
+                    status = str(result.get("status", "")).lower()
+                    if (retcode is not None and int(retcode) != 0) or status in ("failed", "error"):
+                        raise RuntimeError(f"OneBot 返回失败：{result}")
+                if result is False:
+                    raise RuntimeError("OneBot send_group_msg 返回 False")
+                logger.info("群 %s 随机/定时消息已通过 OneBot 客户端发送", gid)
+                return
+            except Exception as exc:
+                direct_errors.append(str(exc))
+                logger.warning("群 %s OneBot 直发失败，尝试下一个发送通道：%s", gid, exc)
+
         umo = self._umos.get(gid) or group.get("session_umo")
         if not umo:
-            # 对已经通过 get_group_list 发现、但尚未在群内发过消息的群，
-            # 使用该机器人事件中记录的平台/消息类型前缀拼出标准群 UMO。
             for source in self._bot_sources.values():
                 prefix = source.get("prefix")
                 if prefix:
                     umo = f"{prefix}:{gid}"
                     break
-        if not umo:
-            raise RuntimeError("尚未获取到本群可用的 unified_msg_origin")
-        sender = getattr(self.context, "send_message", None)
-        if not callable(sender):
-            raise RuntimeError("当前 AstrBot Context 不支持 send_message")
-        chain = MessageChain().message(str(text))
-        result = sender(umo, chain)
-        if hasattr(result, "__await__"):
-            await result
+        if umo:
+            sender = getattr(self.context, "send_message", None)
+            if callable(sender):
+                chain = MessageChain().message(str(text))
+                result = sender(umo, chain)
+                if hasattr(result, "__await__"):
+                    result = await asyncio.wait_for(result, timeout=12)
+                if result is not False:
+                    logger.info("群 %s 消息已通过 AstrBot UMO 发送", gid)
+                    return
+        detail = "; ".join(direct_errors) or "没有可用的 OneBot 直发接口"
+        raise RuntimeError(f"群 {gid} 所有发送通道均失败；UMO={umo!r}；OneBot={detail}")
 
     def _new_fart(self):
         name, effect, emoji = random.choice(self.FARTS)
@@ -1107,22 +1151,47 @@ class FartBattlePlugin(Star):
                 lines.extend(["", f"👑 本月屁王：{'、'.join(self._display_name(item[1]) for item in winners)}", "🎖️ 已授予「月度屁王」称号！"])
         return self._pretty_lines(lines)
 
-    def _quiet(self, now):
-        if not self._bool("enable_quiet_hours", True):
-            return False
+    def _quiet_window(self):
+        """返回免打扰时段的开始、结束分钟；配置无效时返回 None。"""
         try:
             start = str(self.config.get("quiet_start", "00:00"))
             end = str(self.config.get("quiet_end", "08:00"))
-            a = start.split(":")
-            b = end.split(":")
+            a, b = start.split(":"), end.split(":")
             start_min = int(a[0]) * 60 + int(a[1])
             end_min = int(b[0]) * 60 + int(b[1])
-            current = now.hour * 60 + now.minute
-            if start_min == end_min:
-                return False
-            return start_min <= current < end_min if start_min < end_min else current >= start_min or current < end_min
-        except Exception:
+            if not (0 <= start_min < 1440 and 0 <= end_min < 1440):
+                return None
+            return start_min, end_min
+        except (TypeError, ValueError, IndexError):
+            return None
+
+    def _quiet(self, now):
+        if not self._bool("enable_quiet_hours", True):
             return False
+        window = self._quiet_window()
+        if not window:
+            return False
+        start_min, end_min = window
+        current = now.hour * 60 + now.minute
+        if start_min == end_min:
+            return False
+        return start_min <= current < end_min if start_min < end_min else current >= start_min or current < end_min
+
+    def _quiet_end_datetime(self, now):
+        """计算当前免打扰时段结束的本地时间。"""
+        window = self._quiet_window()
+        if not window:
+            return now
+        start_min, end_min = window
+        if start_min == end_min:
+            return now
+        current = now.hour * 60 + now.minute
+        end_day = now.date()
+        if start_min > end_min and current >= start_min:
+            end_day += timedelta(days=1)
+        return datetime.combine(end_day, datetime.min.time()).replace(
+            hour=end_min // 60, minute=end_min % 60, second=0, microsecond=0
+        )
 
     def _bool(self, key, default):
         value = self.config.get(key, default)
@@ -1147,10 +1216,9 @@ class FartBattlePlugin(Star):
         await self._send_group(gid, message)
 
     async def _trigger_random_event(self, gid):
-        """整点空袭后触发低概率群事件；所有成员均以昵称显示，不发送 @。"""
+        """随机分钟独立抽选群事件；所有成员均以昵称显示，不发送 @。"""
         group = self._group(gid)
-        # 随机事件独立于每小时放屁播报，在任意分钟都有机会触发。
-        # 每分钟概率按 8%/小时换算，长期平均频率与旧版一致。
+        # 由调度器按群的 next_random_event_at 到期调用；这里不再进行概率抽签。
         if not self._bool("enable_random_events", True):
             return
         event_pool = [
@@ -1158,15 +1226,16 @@ class FartBattlePlugin(Star):
             "rain", "group_stink", "coin_airdrop", "mask_airdrop", "stink_bomb",
         ]
         event_pool.extend(f"bonus_{i:02d}" for i in range(1, len(self.BONUS_EVENTS) + 1))
-        minute_probability = 1 - (1 - 0.08) ** (1 / 60)
-        if random.random() >= minute_probability:
-            return
-        enabled_events = event_pool
-        selected_event = random.choice(enabled_events)
+        selected_event = random.choice(event_pool)
 
         if selected_event == "fart_god":
             picked = await self._pick_member(gid)
             if not picked:
+                logger.warning("群 %s 随机事件 %s 无可用成员，改为发送群级事件播报", gid, selected_event)
+                await self._send_group(gid, self._pretty_lines([
+                    "🎲【随机事件】", "", "本群触发了一次随机事件，但暂时无法读取可用群成员名单。",
+                    "本轮不指定个人目标，事件播报仍正常发送。",
+                ]))
                 return
             uid, name = picked
             user = self._user(gid, uid, name)
@@ -1182,6 +1251,11 @@ class FartBattlePlugin(Star):
         elif selected_event == "meteor":
             picked = await self._pick_member(gid)
             if not picked:
+                logger.warning("群 %s 随机事件 %s 无可用成员，改为发送群级事件播报", gid, selected_event)
+                await self._send_group(gid, self._pretty_lines([
+                    "🎲【随机事件】", "", "本群触发了一次随机事件，但暂时无法读取可用群成员名单。",
+                    "本轮不指定个人目标，事件播报仍正常发送。",
+                ]))
                 return
             uid, name = picked
             user = self._user(gid, uid, name)
@@ -1196,6 +1270,11 @@ class FartBattlePlugin(Star):
         elif selected_event == "alien":
             picked = await self._pick_member(gid)
             if not picked:
+                logger.warning("群 %s 随机事件 %s 无可用成员，改为发送群级事件播报", gid, selected_event)
+                await self._send_group(gid, self._pretty_lines([
+                    "🎲【随机事件】", "", "本群触发了一次随机事件，但暂时无法读取可用群成员名单。",
+                    "本轮不指定个人目标，事件播报仍正常发送。",
+                ]))
                 return
             uid, name = picked
             user = self._user(gid, uid, name)
@@ -1210,6 +1289,11 @@ class FartBattlePlugin(Star):
         elif selected_event == "immunity":
             picked = await self._pick_member(gid)
             if not picked:
+                logger.warning("群 %s 随机事件 %s 无可用成员，改为发送群级事件播报", gid, selected_event)
+                await self._send_group(gid, self._pretty_lines([
+                    "🎲【随机事件】", "", "本群触发了一次随机事件，但暂时无法读取可用群成员名单。",
+                    "本轮不指定个人目标，事件播报仍正常发送。",
+                ]))
                 return
             uid, name = picked
             user = self._user(gid, uid, name)
@@ -1230,15 +1314,26 @@ class FartBattlePlugin(Star):
                     break
                 uid, name = picked
                 picked_ids.append(uid)
-                hit_results.append(await self._fart_at(gid, uid, name, actor_name="屁界大爆炸", automatic=False))
+                hit_result = await self._fart_at(gid, uid, name, actor_name="屁界大爆炸", automatic=False)
+                hit_results.append(self._event_hit_detail(self._user(gid, uid, name), hit_result))
                 self._award_title(self._user(gid, uid, name), "屁界爆破专家")
             if not hit_results:
+                logger.warning("群 %s 随机事件 %s 未能选出任何成员，改为发送群级事件播报", gid, selected_event)
+                await self._send_group(gid, self._pretty_lines([
+                    "🎲【随机事件】", "", "本群触发了一次群体随机事件，但暂时无法读取可用群成员名单。",
+                    "本轮没有个人中招记录，事件播报仍正常发送。",
+                ]))
                 return
             affected = [self._display_name(self._user(gid, uid)) for uid in picked_ids]
-            lines = ["💥【屁界大爆炸】", "群内臭气反应堆发生连锁爆炸！", f"👥 波及群友：{'、'.join(affected)}", "爆炸已暂时平息，请检查防臭面罩。"]
+            lines = ["💥【屁界大爆炸】", "群内臭气反应堆发生连锁爆炸！", "👥 中招详情：" + "；".join(hit_results), "爆炸已暂时平息，请检查防臭面罩。"]
         elif selected_event == "experiment":
             picked = await self._pick_member(gid)
             if not picked:
+                logger.warning("群 %s 随机事件 %s 无可用成员，改为发送群级事件播报", gid, selected_event)
+                await self._send_group(gid, self._pretty_lines([
+                    "🎲【随机事件】", "", "本群触发了一次随机事件，但暂时无法读取可用群成员名单。",
+                    "本轮不指定个人目标，事件播报仍正常发送。",
+                ]))
                 return
             uid, name = picked
             user = self._user(gid, uid, name)
@@ -1269,11 +1364,17 @@ class FartBattlePlugin(Star):
                     break
                 uid, name = picked
                 picked_ids.append(uid)
-                hit_results.append(await self._fart_at(gid, uid, name, actor_name="天降屁雨", automatic=False))
+                hit_result = await self._fart_at(gid, uid, name, actor_name="天降屁雨", automatic=False)
+                hit_results.append(self._event_hit_detail(self._user(gid, uid, name), hit_result))
             if not hit_results:
+                logger.warning("群 %s 随机事件 %s 未能选出任何成员，改为发送群级事件播报", gid, selected_event)
+                await self._send_group(gid, self._pretty_lines([
+                    "🎲【随机事件】", "", "本群触发了一次群体随机事件，但暂时无法读取可用群成员名单。",
+                    "本轮没有个人中招记录，事件播报仍正常发送。",
+                ]))
                 return
             affected = [self._display_name(self._user(gid, uid)) for uid in picked_ids]
-            lines = ["🌧️💨【天降屁雨】", "气象台预警：本群上空出现大范围屁云！", f"👥 波及群友：{'、'.join(affected)}", "请及时晾晒防臭面罩，短时间内不要开窗。"]
+            lines = ["🌧️💨【天降屁雨】", "气象台预警：本群上空出现大范围屁云！", "👥 中招详情：" + "；".join(hit_results), "请及时晾晒防臭面罩，短时间内不要开窗。"]
         elif selected_event == "group_stink":
             picked_ids, hit_results = [], []
             target_count = random.randint(3, 5)
@@ -1283,11 +1384,17 @@ class FartBattlePlugin(Star):
                     break
                 uid, name = picked
                 picked_ids.append(uid)
-                hit_results.append(await self._fart_at(gid, uid, name, actor_name="全群屁味扩散", automatic=False))
+                hit_result = await self._fart_at(gid, uid, name, actor_name="全群屁味扩散", automatic=False)
+                hit_results.append(self._event_hit_detail(self._user(gid, uid, name), hit_result))
             if not hit_results:
+                logger.warning("群 %s 随机事件 %s 未能选出任何成员，改为发送群级事件播报", gid, selected_event)
+                await self._send_group(gid, self._pretty_lines([
+                    "🎲【随机事件】", "", "本群触发了一次群体随机事件，但暂时无法读取可用群成员名单。",
+                    "本轮没有个人中招记录，事件播报仍正常发送。",
+                ]))
                 return
             affected = [self._display_name(self._user(gid, uid)) for uid in picked_ids]
-            lines = ["☣️【全群屁味】", "警报！不明臭气在群聊空间内迅速扩散！", f"👥 波及群友：{'、'.join(affected)}", "全群进入临时臭气污染状态，建议集体撤离三秒钟。"]
+            lines = ["☣️【全群屁味】", "警报！不明臭气在群聊空间内迅速扩散！", "👥 中招详情：" + "；".join(hit_results), "全群进入临时臭气污染状态，建议集体撤离三秒钟。"]
         elif selected_event == "coin_airdrop":
             picked_ids, rewards = [], []
             target_count = random.randint(2, 4)
@@ -1302,8 +1409,13 @@ class FartBattlePlugin(Star):
                 user["coins"] = int(user.get("coins", 0)) + amount
                 rewards.append(f"{self._display_name(user)}：+{amount} 屁币")
             if not rewards:
+                logger.warning("群 %s 随机事件 %s 无可用成员领取奖励，改为发送群级事件播报", gid, selected_event)
+                await self._send_group(gid, self._pretty_lines([
+                    "🎲【随机事件】", "", "本群触发了一次奖励空投，但暂时无法读取可用群成员名单。",
+                    "本轮奖励未发放，事件播报仍正常发送。",
+                ]))
                 return
-            lines = ["🪙【屁币空投】", "屁币运输机误把本群当成了财富回收站！", f"👥 获得奖励：{'、'.join(r.split('：')[0] for r in rewards)}", "请勿询问屁币是否经过消毒。"]
+            lines = ["🪙【屁币空投】", "屁币运输机误把本群当成了财富回收站！", f"👥 获得奖励：{'；'.join(rewards)}", "请勿询问屁币是否经过消毒。"]
         elif selected_event == "mask_airdrop":
             picked_ids, rewards = [], []
             target_count = random.randint(2, 4)
@@ -1317,11 +1429,21 @@ class FartBattlePlugin(Star):
                 self._grant_immunity(user, 1)
                 rewards.append(f"{self._display_name(user)}：防臭免疫 +1（有效期 7 天，当前 {self._immunity_count(user)} 次）")
             if not rewards:
+                logger.warning("群 %s 随机事件 %s 无可用成员领取奖励，改为发送群级事件播报", gid, selected_event)
+                await self._send_group(gid, self._pretty_lines([
+                    "🎲【随机事件】", "", "本群触发了一次奖励空投，但暂时无法读取可用群成员名单。",
+                    "本轮奖励未发放，事件播报仍正常发送。",
+                ]))
                 return
-            lines = ["😷【防臭面罩空投】", "防臭研究所紧急空投了一批面罩！", f"👥 获得免疫：{'、'.join(r.split('：')[0] for r in rewards)}", "请妥善保管，别拿去当眼罩。"]
+            lines = ["😷【防臭面罩空投】", "防臭研究所紧急空投了一批面罩！", f"👥 获得免疫：{'；'.join(rewards)}", "请妥善保管，别拿去当眼罩。"]
         elif selected_event == "stink_bomb":
             picked = await self._pick_member(gid)
             if not picked:
+                logger.warning("群 %s 随机事件 %s 无可用成员，改为发送群级事件播报", gid, selected_event)
+                await self._send_group(gid, self._pretty_lines([
+                    "🎲【随机事件】", "", "本群触发了一次随机事件，但暂时无法读取可用群成员名单。",
+                    "本轮不指定个人目标，事件播报仍正常发送。",
+                ]))
                 return
             uid, name = picked
             carrier = self._user(gid, uid, name)
@@ -1332,16 +1454,18 @@ class FartBattlePlugin(Star):
                 "💥 炸弹爆炸！臭气冲击波向周围扩散！",
             ]
             hit_ids, hit_results = [uid], []
-            hit_results.append(await self._fart_at(gid, uid, name, actor_name="臭屁炸弹", automatic=False))
+            hit_result = await self._fart_at(gid, uid, name, actor_name="臭屁炸弹", automatic=False)
+            hit_results.append(self._event_hit_detail(carrier, hit_result))
             for _ in range(random.randint(2, 4)):
                 target = await self._pick_member(gid, exclude_id=hit_ids)
                 if not target:
                     break
                 target_uid, target_name = target
                 hit_ids.append(target_uid)
-                hit_results.append(await self._fart_at(gid, target_uid, target_name, actor_name="臭屁炸弹冲击波", automatic=False))
+                hit_result = await self._fart_at(gid, target_uid, target_name, actor_name="臭屁炸弹冲击波", automatic=False)
+                hit_results.append(self._event_hit_detail(self._user(gid, target_uid, target_name), hit_result))
             affected = [self._display_name(self._user(gid, target_id)) for target_id in hit_ids]
-            lines.extend([f"👥 波及群友：{'、'.join(affected)}", "防爆小组提醒：请勿捡拾来历不明的可疑物品。"] )
+            lines.extend(["👥 中招详情：" + "；".join(hit_results), "防爆小组提醒：请勿捡拾来历不明的可疑物品。"] )
         elif selected_event.startswith("bonus_"):
             bonus_excluded_ids = []
             index = int(selected_event.split("_")[1]) - 1
@@ -1356,10 +1480,13 @@ class FartBattlePlugin(Star):
                         break
                     uid, name = picked
                     picked_ids.append(uid)
-                    results.append(await self._fart_at(gid, uid, name, actor_name=title, automatic=False))
+                    hit_result = await self._fart_at(gid, uid, name, actor_name=title, automatic=False)
+                    results.append(self._event_hit_detail(self._user(gid, uid, name), hit_result))
                 if results:
                     affected = [self._display_name(self._user(gid, uid)) for uid in picked_ids]
-                    lines.append(f"👥 波及群友：{'、'.join(affected)}")
+                    lines.append("👥 中招详情：" + "；".join(results))
+                else:
+                    lines.append("👥 中招详情：暂时无法读取群成员名单，本轮未指定个人目标")
                 if mode == "mix":
                     lines.append("🎁 混合事件：另有屁币补给！")
                     reward_names = []
@@ -1371,15 +1498,17 @@ class FartBattlePlugin(Star):
                         user = self._user(gid, uid, name)
                         amount = random.randint(10, 45)
                         user["coins"] = int(user.get("coins", 0)) + amount
-                        reward_names.append(self._display_name(user))
+                        reward_names.append(f"{self._display_name(user)}：+{amount} 屁币")
                     if reward_names:
                         lines.append(f"👥 获得奖励：{'、'.join(reward_names)}")
             elif mode == "hit":
                 picked = await self._pick_member(gid)
                 if picked:
                     uid, name = picked
-                    await self._fart_at(gid, uid, name, actor_name=title, automatic=False)
-                    lines.append(f"👥 波及群友：{self._display_name(self._user(gid, uid, name))}")
+                    hit_result = await self._fart_at(gid, uid, name, actor_name=title, automatic=False)
+                    lines.append("👥 中招详情：" + self._event_hit_detail(self._user(gid, uid, name), hit_result))
+                else:
+                    lines.append("👥 中招详情：本轮无法读取群成员名单，未指定个人目标")
             elif mode == "coin":
                 picked_ids, rewards = [], []
                 for _ in range(random.randint(2, 4)):
@@ -1393,7 +1522,7 @@ class FartBattlePlugin(Star):
                     amount = random.randint(15, 55)
                     user["coins"] = int(user.get("coins", 0)) + amount
                     rewards.append(f"{self._display_name(user)}：+{amount} 屁币")
-                lines.append(f"👥 获得奖励：{'、'.join(r.split('：')[0] for r in rewards)}")
+                lines.append(f"👥 获得奖励：{'；'.join(rewards)}" if rewards else "👥 获得奖励：暂时无法读取群成员名单，本轮未发放")
             elif mode == "immunity":
                 picked_ids, rewards = [], []
                 for _ in range(random.randint(1, 3)):
@@ -1406,8 +1535,8 @@ class FartBattlePlugin(Star):
                     user = self._user(gid, uid, name)
                     total = self._grant_immunity(user, 1)
                     rewards.append(f"{self._display_name(user)}：限时免疫 +1（7 天有效，当前 {total} 次）")
-                lines.append(f"👥 获得免疫：{'、'.join(r.split('：')[0] for r in rewards)}")
-            lines.extend(["", "事件已结算，屁币与中屁记录已计入个人数据。"])
+                lines.append(f"👥 获得免疫：{'；'.join(rewards)}" if rewards else "👥 获得免疫：暂时无法读取群成员名单，本轮未发放")
+            lines.extend(["", "事件已结算，成功产生的奖励与中屁记录已计入个人数据。"])
         else:
             return
 
@@ -1416,11 +1545,12 @@ class FartBattlePlugin(Star):
             event_hit = await self._pick_member(gid, exclude_id=bonus_excluded_ids if selected_event.startswith("bonus_") else None)
             if event_hit:
                 hit_uid, hit_name = event_hit
-                await self._fart_at(gid, hit_uid, hit_name, actor_name="随机事件", automatic=False)
-                lines.extend(["🎯【事件附赠随机放屁】", f"🎯 附赠命中：{self._display_name(self._user(gid, hit_uid, hit_name))}"])
+                extra_result = await self._fart_at(gid, hit_uid, hit_name, actor_name="随机事件", automatic=False)
+                lines.extend(["🎯【事件附赠随机放屁】", "🎯 中招详情：" + self._event_hit_detail(self._user(gid, hit_uid, hit_name), extra_result)])
 
         self._save()
         await self._send_group(gid, self._pretty_lines(self._compact_event_lines(lines)))
+        logger.info("群 %s 随机事件已发送：%s", gid, selected_event)
 
     async def _daily_immunity_broadcast(self, gid, today):
         """每日 00:10 为本群抽选一名免疫者，并发放一次免疫次数。"""
@@ -1503,55 +1633,81 @@ class FartBattlePlugin(Star):
         self._save()
 
     async def _discover_all_groups(self):
-        """从所有已连接的机器人实例查询其完整群列表，而非只遍历已发言群。"""
+        """从 AstrBot v4.0+ 的平台管理器枚举全部已连接平台，再获取每个平台的群列表。"""
         discovered = set()
         known_gids = set(self._umos)
-        for source in list(self._bot_sources.values()):
-            bot = source.get("bot")
-            prefix = source.get("prefix")
-            if bot is None or not prefix:
-                continue
-            for attr in ("self_id", "bot_id", "uin", "account_id"):
-                self._remember_bot_id(getattr(bot, attr, None))
-            api = getattr(bot, "api", None)
-            callers = [getattr(api, "call_action", None), getattr(bot, "call_action", None)]
-            groups = None
-            for caller in callers:
-                if not callable(caller):
+        manager = getattr(self.context, "platform_manager", None)
+        platforms = getattr(manager, "platform_insts", None) if manager is not None else None
+        if platforms is None and manager is not None:
+            getter = getattr(manager, "get_insts", None)
+            if callable(getter):
+                platforms = getter()
+        if platforms is None:
+            logger.warning("无法从 AstrBot Context 获取 platform_manager.platform_insts；暂时保留已知群")
+            return discovered
+
+        for platform in list(platforms):
+            try:
+                meta = platform.meta()
+                platform_id = str(getattr(meta, "id", "") or "").strip()
+                if not platform_id:
+                    logger.warning("发现平台实例但缺少 meta.id，跳过群列表发现：%r", platform)
                     continue
-                try:
-                    result = caller("get_group_list")
-                    if hasattr(result, "__await__"):
-                        result = await asyncio.wait_for(result, timeout=12)
-                    if isinstance(result, dict):
-                        result = result.get("data", result.get("groups", result.get("result")))
-                    if isinstance(result, (list, tuple)):
-                        groups = result
-                        break
-                except Exception as exc:
-                    logger.warning("获取机器人群列表失败：%s", exc)
-            if groups is None:
-                logger.warning("当前机器人实例无法获取完整群列表，将保留已知群作为回退")
-                continue
-            for item in groups:
-                if isinstance(item, dict):
-                    raw_gid = item.get("group_id", item.get("id"))
-                else:
-                    raw_gid = getattr(item, "group_id", getattr(item, "id", None))
-                if raw_gid is None:
+                client_getter = getattr(platform, "get_client", None)
+                bot = client_getter() if callable(client_getter) else None
+                if bot is None:
+                    logger.warning("平台 %s 未提供可用 get_client()，无法查询群列表", platform_id)
                     continue
-                gid = str(raw_gid)
-                umo = f"{prefix}:{gid}"
-                self._bots[gid] = bot
-                self._umos[gid] = umo
-                group = self._group(gid)
-                group["session_umo"] = umo
-                discovered.add(gid)
+                prefix = f"{platform_id}:GroupMessage"
+                self._bot_sources[id(bot)] = {"bot": bot, "prefix": prefix}
+                for attr in ("self_id", "bot_id", "uin", "account_id"):
+                    self._remember_bot_id(getattr(bot, attr, None))
+                api = getattr(bot, "api", None)
+                callers = [getattr(api, "call_action", None), getattr(bot, "call_action", None)]
+                groups = None
+                for caller in callers:
+                    if not callable(caller):
+                        continue
+                    try:
+                        result = caller("get_group_list")
+                        if hasattr(result, "__await__"):
+                            result = await asyncio.wait_for(result, timeout=12)
+                        if isinstance(result, dict):
+                            result = result.get("data", result.get("groups", result.get("result")))
+                        if isinstance(result, (list, tuple)):
+                            groups = result
+                            break
+                    except Exception as exc:
+                        logger.warning("平台 %s 获取群列表失败：%s", platform_id, exc)
+                if groups is None:
+                    logger.warning("平台 %s 未返回群列表；不会将未验证的群标记为已发现", platform_id)
+                    continue
+                logger.info("放屁大作战平台 %s 已连接，获取到 %s 个群", platform_id, len(groups))
+                for item in groups:
+                    if isinstance(item, dict):
+                        raw_gid = item.get("group_id", item.get("id"))
+                    else:
+                        raw_gid = getattr(item, "group_id", getattr(item, "id", None))
+                    if raw_gid is None:
+                        continue
+                    gid = str(raw_gid)
+                    umo = f"{prefix}:{gid}"
+                    self._bots[gid] = bot
+                    self._umos[gid] = umo
+                    group = self._group(gid)
+                    if group.get("session_umo") != umo:
+                        group["session_umo"] = umo
+                    discovered.add(gid)
+            except Exception as exc:
+                logger.exception("枚举 AstrBot 平台实例时发生异常：%s", exc)
+
         if discovered:
             self._save()
             new_gids = discovered - known_gids
             if new_gids:
-                logger.info("放屁大作战发现新增机器人所在群：%s 个", len(new_gids))
+                logger.info("放屁大作战首次发现并登记 %s 个群", len(new_gids))
+        logger.info("放屁大作战群发现完成：平台 %s 个，发现群 %s 个，已知群 %s 个",
+                    len(list(platforms)), len(discovered), len(set(self.state.get("groups", {})) | set(self._umos)))
         return discovered
 
     async def _announcement_loop(self):
@@ -1576,16 +1732,55 @@ class FartBattlePlugin(Star):
                             await self._hourly_broadcast(gid)
                         except Exception as exc:
                             logger.warning("群 %s 整点定时任务失败：%s", gid, exc)
-            event_minute_slot = now.strftime("%Y-%m-%d-%H-%M")
-            if self._last_event_minute != event_minute_slot:
-                self._last_event_minute = event_minute_slot
-                if self._bool("enable_random_events", True):
-                    all_event_gids = set(self.state.get("groups", {}).keys()) | set(self._umos.keys())
-                    for gid in sorted(all_event_gids):
+            # 定期刷新机器人完整群列表，避免新群未发言过就不进入事件调度范围。
+            discovery_slot = now.strftime("%Y-%m-%d-%H-") + str(now.minute // 5)
+            if self._last_event_discovery_slot != discovery_slot:
+                self._last_event_discovery_slot = discovery_slot
+                try:
+                    await self._discover_all_groups()
+                except Exception as exc:
+                    logger.warning("随机事件定期刷新群列表失败，继续使用已知群：%s", exc)
+            if self._bool("enable_random_events", True):
+                all_event_gids = set(self.state.get("groups", {}).keys()) | set(self._umos.keys())
+                for gid in sorted(all_event_gids):
+                    try:
+                        group = self._group(gid)
+                        due_at = group.get("next_random_event_at")
+                        # 随机事件与整点播报共用免打扰时段；到期事件顺延至免打扰结束。
+                        if self._quiet(now):
+                            quiet_end = self._quiet_end_datetime(now).timestamp()
+                            if not isinstance(due_at, (int, float)) or due_at <= now.timestamp():
+                                group["next_random_event_at"] = quiet_end
+                                self._save()
+                            continue
+                        if not isinstance(due_at, (int, float)):
+                            # 首次启用时错开 3–10 分钟，避免所有群同时刷事件。
+                            due_at = now.timestamp() + random.randint(180, 600)
+                            group["next_random_event_at"] = due_at
+                            self._save()
+                            continue
+                        if now.timestamp() < due_at:
+                            continue
+                        # 每次倒计时到期后安排下一轮；概率为 0 时可完全暂停事件但保留调度。
+                        next_delay = random.randint(15 * 60, 25 * 60)
+                        group["next_random_event_at"] = now.timestamp() + next_delay
+                        self._save()
                         try:
-                            await self._trigger_random_event(gid)
-                        except Exception as exc:
-                            logger.warning("群 %s 随机事件触发失败：%s", gid, exc)
+                            probability = int(self.config.get("random_event_probability", 100))
+                        except (TypeError, ValueError):
+                            probability = 100
+                        probability = max(0, min(100, probability))
+                        if random.randint(1, 100) > probability:
+                            logger.info("群 %s 随机事件本轮未通过概率抽选（概率 %s%%），下一轮约 %s 分钟后", gid, probability, round(next_delay / 60))
+                            continue
+                        logger.info("群 %s 随机事件到期并通过概率抽选（概率 %s%%），下一次预计 %s 分钟后", gid, probability, round(next_delay / 60))
+                        await asyncio.wait_for(self._trigger_random_event(gid), timeout=45)
+                    except Exception as exc:
+                        # 发送失败时短间隔重试，避免一次异常让本群长时间没有事件。
+                        group = self._group(gid)
+                        group["next_random_event_at"] = datetime.now().timestamp() + 120
+                        self._save()
+                        logger.exception("群 %s 随机事件触发/发送失败，2 分钟后重试：%s", gid, exc)
             if now.hour == 23 and now.minute == 10 and now.weekday() == 6 and self._bool("enable_weekly_news", True):
                 week_key = now.strftime("%Y-%m-%d")
                 await self._discover_all_groups()
@@ -1633,9 +1828,20 @@ class FartBattlePlugin(Star):
                         logger.warning("群 %s 今日屁王颁奖播报失败：%s", gid, exc)
             await asyncio.sleep(max(1, 60 - datetime.now().second))
 
+    async def _announcement_supervisor(self):
+        """守护定时循环：任何未捕获异常都不能让随机事件永久停摆。"""
+        while True:
+            try:
+                await self._announcement_loop()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.exception("放屁大作战调度循环意外退出，5 秒后自动恢复：%s", exc)
+                await asyncio.sleep(5)
+
     async def initialize(self):
-        self._scheduler_task = asyncio.create_task(self._announcement_loop())
-        logger.info("放屁大作战定时任务已启动：每小时指定分钟随机放屁，随机事件可在任意分钟触发，每日23:00公布今日屁王，每日00:10公布今日免疫者，每周日23:10发布屁界新闻，每月1日23:20公布上月屁榜")
+        self._scheduler_task = asyncio.create_task(self._announcement_supervisor())
+        logger.info("放屁大作战调度守护已启动：随机事件按群独立倒计时触发（15–25 分钟），支持概率配置与免打扰时段，异常退出将自动恢复")
 
     async def terminate(self):
         if self._scheduler_task and not self._scheduler_task.done():
